@@ -81,8 +81,8 @@ export function register(on, options) {
       }
       summary = mine.report.summary;
 
-      opened = await $.ui.open({ id: PANE_ID, title: "Blast Radius", focus: true, rows: paneRows(mine.report) });
-      if (!opened.isPlaced) {
+      opened = await $.ui.open({ id: PANE_ID, title: "Blast Radius", focus: true, rows: paneRows(mine), columns: PANE_COLUMNS });
+      if (!opened.isPlaced && !mine.paneDrawn) {
         mine.where = "band";
       }
       $.ui.invalidate("ui.render");
@@ -107,9 +107,8 @@ export function register(on, options) {
       // Close this call's pane before releasing the hold, so the next call's
       // pane can't be the one that gets closed.
       try {
-        if (opened.isPlaced) {
-          await $.ui.close({ id: PANE_ID });
-        }
+        // Even when open() said it wasn't placed: a surface may show it anyway.
+        await $.ui.close({ id: PANE_ID });
       } catch {
         // the pane is already gone
       }
@@ -138,6 +137,15 @@ export function register(on, options) {
   on("ui.render", { component: "Pane" }, ($, e, next) => {
     if (e.requestId !== PANE_ID || held === null || held.report === null) {
       return next(e);
+    }
+    // The pane is on screen after all (the desktop app can show it even when
+    // open() said it wasn't placed): one report is enough, so drop the band.
+    if (!held.paneDrawn) {
+      held.paneDrawn = true;
+      if (held.where === "band") {
+        held.where = "pane";
+        $.ui.invalidate("ui.render");
+      }
     }
     return draw($.ui.resolve(e), held);
   });
@@ -602,8 +610,41 @@ function size(bytes) {
 
 // ---- Drawing --------------------------------------------------------------
 
-function paneRows(report) {
-  return Math.min(24, 9 + report.lines.length + (report.more ? 1 : 0));
+// The pane's width in columns, and the text width inside its border and padding.
+const PANE_COLUMNS = 64;
+const TEXT_COLUMNS = PANE_COLUMNS - 4;
+// A longer command keeps its first and last rows, where the rm usually is.
+const COMMAND_MAX_ROWS = 20;
+
+/** Rows `text` takes when wrapped at `width`. */
+function textRows(text, width = TEXT_COLUMNS) {
+  return String(text ?? "").split("\n").reduce((n, line) => n + Math.max(1, Math.ceil(line.length / width)), 0);
+}
+
+/** The command as the pane shows it: whole, or its head and tail with the middle left out. */
+export function shownCommand(command, width = TEXT_COLUMNS, maxRows = COMMAND_MAX_ROWS) {
+  const text = String(command);
+  if (textRows(text, width) <= maxRows) {
+    return text;
+  }
+  // Cut into display rows, then keep a third from the start and the rest from the end.
+  const rows = text.split("\n").flatMap((line) => line === "" ? [""] : line.match(new RegExp(`.{1,${width}}`, "g")));
+  const head = Math.floor((maxRows - 1) / 3);
+  const tail = maxRows - 1 - head;
+  const left = rows.length - head - tail;
+  return [...rows.slice(0, head), `… ${left} more ${left === 1 ? "row" : "rows"} …`, ...rows.slice(-tail)].join("\n");
+}
+
+function paneRows(state) {
+  const { report } = state;
+  const rows = 2 // border
+    + 1 // title
+    + 1 + textRows(shownCommand(state.command)) // "Command" and the command
+    + textRows(`Would    ${report.summary}`)
+    + (report.lines.length > 0 || report.more ? 1 + report.lines.length + (report.more ? 1 : 0) : 0)
+    + (report.note ? textRows(report.note) : 0)
+    + 1 + 2; // gap, buttons and the hint, which may wrap
+  return Math.min(48, rows);
 }
 
 function draw(t, state) {
@@ -626,9 +667,10 @@ function draw(t, state) {
     paddingX: 1,
     children: [
       Text({ key: "title", bold: true, color: "yellow", children: `⚠ Blast Radius · ${state.risk.label}` }),
-      Text({ key: "cmd", children: [Text({ dimColor: true, children: "Command  " }), Text({ bold: true, children: state.command })], wrap: "truncate-end" }),
-      Text({ key: "sum", children: [Text({ dimColor: true, children: "Would    " }), Text({ color: "red", bold: true, children: report.summary })] }),
-      Box({ key: "list", flexDirection: "column", marginTop: 1, children: list }),
+      Text({ key: "cmdlabel", dimColor: true, children: "Command" }),
+      Text({ key: "cmd", bold: true, children: shownCommand(state.command), wrap: "wrap" }),
+      Text({ key: "sum", wrap: "wrap", children: [Text({ dimColor: true, children: "Would    " }), Text({ color: "red", bold: true, children: report.summary })] }),
+      list.length > 0 ? Box({ key: "list", flexDirection: "column", marginTop: 1, children: list }) : null,
       report.note ? Text({ key: "note", dimColor: true, italic: true, children: report.note, wrap: "wrap" }) : null,
       Box({
         key: "buttons",
