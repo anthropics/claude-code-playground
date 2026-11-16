@@ -13,6 +13,11 @@
       "description": "Holds risky shell commands and shows what they would change, with Proceed and Cancel buttons."
     },
     {
+      "name": "dawa-tools",
+      "source": "./dawa-tools",
+      "description": "Pick the model and effort with the mouse, switch mods on and off, and see which model each external harness uses."
+    },
+    {
       "name": "replay-theater",
       "source": "./replay-theater",
       "description": "Step through the file edits Claude made in the last turn, one diff at a time."
@@ -21,6 +26,11 @@
       "name": "token-weather",
       "source": "./token-weather",
       "description": "A live forecast of the context window, drawn above the prompt."
+    },
+    {
+      "name": "apkforge-agents",
+      "source": "./apkforge-agents",
+      "description": "Side pane for ApkForge: opencode tasks, shell commands, monitors and subagents, with avatars and progress bars."
     }
   ]
 }

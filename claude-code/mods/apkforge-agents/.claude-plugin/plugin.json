@@ -1,0 +1,6 @@
+{
+  "name": "apkforge-agents",
+  "version": "0.2.0",
+  "description": "Side pane for ApkForge: opencode tasks, shell commands and monitors, and subagents",
+  "types": "./types/index.d.ts"
+}
