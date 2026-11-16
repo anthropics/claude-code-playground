@@ -25,6 +25,7 @@ declare module 'claude-code' {
       mods: ModRow[]
       harnesses: HarnessRow[]
       notice: string
+      isOpen: boolean
     }
   }
 }

@@ -3,9 +3,10 @@
 //
 // Dawa Tools: a control panel for the session.
 //
-// ui.render (AbovePrompt): one row with the model and effort in use and a
-// button on the right that opens the panel.
-// ui.render (Pane): clickable model and effort, the installed mods with an
+// ui.render (AbovePrompt): a divider line, one row with the model and effort in
+// use on the left, and a button on the right that shows or hides the panel
+// in a column on the right, beside the other mods' rows.
+// The panel: clickable model and effort, the installed mods with an
 // On/Off switch each, and the external harnesses with the models each one
 // offers and the one Claude last chose for it.
 // The picked model goes through the built-in /model, so the session itself
@@ -20,7 +21,6 @@ import type { HarnessRow, ModRow, Seen, Selection } from '../types'
 
 type Engine = EngineInterface
 
-const PANE = 'dawa-tools'
 const TOOL = 'mcp__dawa-tools__harness_model'
 
 const MODELS = [
@@ -45,6 +45,7 @@ const harnesses = atom(
   [] as HarnessRow[],
 )
 const notice = atom({ plugin: 'dawa-tools', key: 'notice' } as const, '')
+const isOpen = atom({ plugin: 'dawa-tools', key: 'isOpen' } as const, false)
 
 type HarnessConfig = {
   id: string
@@ -197,8 +198,20 @@ const applyModel = async ($: Engine, model: string) => {
   })
 }
 
+// What the session really uses, from the last request; the pick only fills in
+// before the first request, or until the next one after a click.
+const current = (picked: Selection, used: Seen) => ({
+  model: used.model !== '' ? used.model : (picked.model ?? ''),
+  effort: used.effort !== '' ? used.effort : (picked.effort ?? ''),
+})
+
 const choose = async ($: Engine, patch: Partial<Selection>) => {
-  await update($, selection, current => ({ ...current, ...patch }))
+  await update($, selection, now => ({ ...now, ...patch }))
+  // Shown at once; the next request confirms it.
+  await update($, seen, now => ({
+    model: patch.model ?? now.model,
+    effort: patch.effort ?? now.effort,
+  }))
   await $.store.set('selection', {
     ...(((await $.store.get('selection')) ?? {}) as Selection),
     ...patch,
@@ -209,14 +222,15 @@ const choose = async ($: Engine, patch: Partial<Selection>) => {
   }
 }
 
-const openPane = async ($: Engine) => {
-  await $.ui.open({
-    id: PANE,
-    title: 'Dawa Tools',
-    focus: true,
-    closeOnEscape: true,
-  })
-  await Promise.all([loadMods($), loadHarnesses($)])
+// Shows or hides the panel inside the band above the prompt.
+const togglePanel = async ($: Engine) => {
+  const next = !(await read($, isOpen))
+
+  await update($, isOpen, () => next)
+
+  if (next) {
+    await Promise.all([loadMods($), loadHarnesses($)])
+  }
 }
 
 export const register: Register = on => {
@@ -260,16 +274,35 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'dawa-tools' }, async $ => {
-    await openPane($)
+    await togglePanel($)
 
-    return { text: 'Dawa Tools opened.' }
+    return { text: 'Dawa Tools toggled.' }
   })
   on('turn.step', async function* ($, e, next) {
     if (e.agentId !== undefined) {
       return yield* next(e)
     }
 
-    const chosen = ((await $.store.get('selection')) ?? {}) as Partial<Selection>
+    const chosen = { model: null, effort: null, ...((await $.store.get('selection')) ?? {}) } as Selection
+    const incoming = String(e.effort ?? '')
+    const lastIncoming = (await $.store.get('incomingEffort')) as string | undefined
+    // A model or effort that differs from the panel's pick came from /model or
+    // /effort typed later: the session wins and the old pick is dropped.
+    const stale: Partial<Selection> = {}
+
+    if (chosen.model !== null && labelOf(e.model) !== labelOf(chosen.model)) {
+      stale.model = null
+    }
+    if (chosen.effort !== null && lastIncoming !== undefined && incoming !== lastIncoming) {
+      stale.effort = null
+    }
+    if (Object.keys(stale).length > 0) {
+      Object.assign(chosen, stale)
+      await $.store.set('selection', chosen)
+      await update($, selection, () => chosen)
+    }
+    await $.store.set('incomingEffort', incoming)
+
     const effort = chosen.effort ?? e.effort
 
     await update($, seen, () => ({ model: e.model, effort: String(effort ?? '') }))
@@ -329,30 +362,49 @@ export const register: Register = on => {
 
     const below = await next(e)
     const { Box, Button, Text } = $.ui.resolve(e)
-    const picked = await read($, selection)
-    const used = await read($, seen)
-    const model = picked.model ?? used.model
-    const effort = picked.effort ?? used.effort
+    const { model, effort } = current(await read($, selection), await read($, seen))
+    const open = await read($, isOpen)
+    // Wider than any terminal; the row below clips it to the real width.
+    const columns = 500
 
     return (
       <Box flexDirection="column">
-        <Box justifyContent="space-between">
-          <Text dimColor>
-            {labelOf(model)} · effort {effort === '' ? 'default' : effort}
+        <Box height={1} overflow="hidden">
+          <Text dimColor wrap="truncate">
+            {'─'.repeat(columns)}
           </Text>
-          <Button
-            key="open"
-            label="◆ Dawa Tools"
-            variant="primary"
-            onPress={() => void openPane($)}
-          />
         </Box>
-        {below}
+        <Box>
+          <Box flexDirection="column" flexShrink={0}>
+            <Text dimColor>
+              {labelOf(model)} · effort {effort === '' ? 'default' : effort}
+            </Text>
+            {below}
+          </Box>
+          <Box
+            flexDirection="column"
+            flexGrow={1}
+            minWidth={open ? 50 : undefined}
+            paddingLeft={open ? 2 : 0}
+          >
+            <Box justifyContent="flex-end">
+              <Button
+                key="open"
+                label={open ? '◆ Dawa Tools [-]' : '◆ Dawa Tools'}
+                variant="primary"
+                onPress={() => void togglePanel($)}
+              />
+            </Box>
+            {open && (await panel($, e))}
+          </Box>
+        </Box>
       </Box>
     )
   })
+}
 
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+// The panel, drawn inside the band when the button is on.
+const panel = async ($: Engine, e: Parameters<Engine['ui']['resolve']>[0]) => {
     const { Box, Button, Text } = $.ui.resolve(e)
     const picked = await read($, selection)
     const used = await read($, seen)
@@ -367,83 +419,101 @@ export const register: Register = on => {
         </Text>
       </Button>
     )
-    const heading = (text: string) => (
-      <Text weight="bold">{text.toUpperCase()}</Text>
+    const { model: modelNow, effort: effortNow } = current(picked, used)
+
+    const label = (text: string) => (
+      <Box width={9} flexShrink={0}>
+        <Text weight="bold" dimColor>
+          {text}
+        </Text>
+      </Box>
     )
-    const modelNow = picked.model ?? used.model
-    const effortNow = picked.effort ?? used.effort
+    // One cell per mod, all the same width, so the names line up in columns.
+    const nameWidth = modRows.reduce((most, mod) => Math.max(most, mod.name.length), 0)
+    const harnessWidth = harnessRows.reduce((most, row) => Math.max(most, row.name.length), 0)
 
     return (
-      <Box flexDirection="column" gap={1}>
-        <Box flexDirection="column">
-          <Box gap={1}>
-            <Text dimColor>MODEL </Text>
+      <Box flexDirection="column">
+        <Box>
+          {label('MODEL')}
+          <Box flexWrap="wrap" columnGap={1}>
             {MODELS.map(one =>
               chip(`model:${one.key}`, one.label, labelOf(modelNow) === one.label, () =>
                 void choose($, { model: one.id }),
               ),
             )}
-          </Box>
-          <Box gap={1}>
-            <Text dimColor>EFFORT</Text>
-            {EFFORTS.map(one =>
-              chip(`effort:${one}`, one, effortNow === one, () =>
-                void choose($, { effort: one }),
-              ),
-            )}
-          </Box>
-          <Box gap={1}>
             {chip('reset', 'use session default', false, () =>
               void choose($, { model: null, effort: null }),
             )}
           </Box>
         </Box>
 
-        <Box flexDirection="column">
-          {heading('Mods')}
-          {modRows.length === 0 && <Text dimColor>No installed mods found.</Text>}
-          {modRows.map(mod => (
-            <Box key={`mod:${mod.id}`} gap={1}>
-              <Text color={mod.isEnabled ? 'success' : 'inactive'}>
-                {mod.isEnabled ? '●' : '○'}
-              </Text>
-              <Text>{mod.name}</Text>
-              {chip(`toggle:${mod.id}`, mod.isEnabled ? 'On' : 'Off', mod.isEnabled, () =>
-                void toggleMod($, mod),
-              )}
-            </Box>
-          ))}
-        </Box>
-
-        <Box flexDirection="column">
-          <Box gap={1}>
-            {heading('Harnesses')}
-            {chip('refresh', 'refresh', false, () => void loadHarnesses($))}
+        <Box>
+          {label('EFFORT')}
+          <Box flexWrap="wrap" columnGap={1}>
+            {EFFORTS.map(one =>
+              chip(`effort:${one}`, one, effortNow === one, () =>
+                void choose($, { effort: one }),
+              ),
+            )}
           </Box>
-          {harnessRows.length === 0 && <Text dimColor>No harnesses configured.</Text>}
-          {harnessRows.map(row => (
-            <Box key={`harness:${row.id}`} flexDirection="column">
-              <Box gap={1}>
-                <Text weight="bold">{row.name}</Text>
-                <Text dimColor>using</Text>
-                <Text color={row.current === null ? 'inactive' : 'success'}>
-                  {row.current ?? 'not set'}
-                </Text>
-              </Box>
-              {row.error !== null && <Text color="error">{row.error}</Text>}
-              <Box flexWrap="wrap" columnGap={1}>
-                {row.models.map(model => (
-                  <Text key={`${row.id}:${model}`} inverse={model === row.current} dimColor={model !== row.current}>
-                    {model}
-                  </Text>
-                ))}
-              </Box>
-            </Box>
-          ))}
         </Box>
 
-        {message !== '' && <Text dimColor>{message}</Text>}
+        <Box>
+          {label('MODS')}
+          <Box flexWrap="wrap" columnGap={2}>
+            {modRows.length === 0 && <Text dimColor>No installed mods found.</Text>}
+            {modRows.map(mod => (
+              <Button key={`toggle:${mod.id}`} plain onPress={() => void toggleMod($, mod)}>
+                <Text color={mod.isEnabled ? 'success' : 'inactive'}>
+                  {mod.isEnabled ? '● ' : '○ '}
+                </Text>
+                <Text dimColor={!mod.isEnabled}>{mod.name.padEnd(nameWidth)}</Text>
+              </Button>
+            ))}
+          </Box>
+        </Box>
+
+        <Box>
+          {label('HARNESS')}
+          <Box flexDirection="column">
+            {harnessRows.length === 0 && <Text dimColor>No harnesses configured.</Text>}
+            {harnessRows.map(row => (
+              <Box key={`harness:${row.id}`}>
+                <Box width={harnessWidth + 2} flexShrink={0}>
+                  <Text weight="bold">{row.name}</Text>
+                </Box>
+                <Box width={9} flexShrink={0}>
+                  <Text color={row.current === null ? 'inactive' : 'success'}>
+                    {row.current === null ? 'not set' : 'in use'}
+                  </Text>
+                </Box>
+                {row.error !== null ? (
+                  <Text color="error" wrap="truncate">
+                    {row.error}
+                  </Text>
+                ) : (
+                  <Box columnGap={2} overflow="hidden">
+                    {row.models.map(model => (
+                      <Text
+                        key={`${row.id}:${model}`}
+                        wrap="truncate"
+                        inverse={model === row.current}
+                        dimColor={model !== row.current}
+                      >
+                        {model}
+                      </Text>
+                    ))}
+                  </Box>
+                )}
+              </Box>
+            ))}
+            <Box columnGap={1}>
+              {chip('refresh', 'refresh', false, () => void loadHarnesses($))}
+              {message !== '' && <Text dimColor>{message}</Text>}
+            </Box>
+          </Box>
+        </Box>
       </Box>
     )
-  })
 }

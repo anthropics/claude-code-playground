@@ -10,7 +10,7 @@ A row above the prompt shows the model and effort in use, with a **◆ Dawa Tool
  Sonnet 5.5 · effort medium                                     ◆ Dawa Tools
 ```
 
-Pressing the button, or running `/dawa-tools`, opens a pane:
+Pressing the button, or running `/dawa-tools`, shows or hides the panel on the right of the band above the prompt, beside the other mods:
 
 ```text
  MODEL   Haiku 5.5  Sonnet 5.5  Opus 5.5  Fable 5.1
@@ -37,9 +37,8 @@ Pressing the button, or running `/dawa-tools`, opens a pane:
 | `session.start` | Restores the saved choice, runs `/model` with the saved model, registers `/dawa-tools` and the `harness_model` tool, and loads mods and harnesses. |
 | `turn.step` | Rewrites `effort` on main-loop requests when a choice is saved. |
 | `tool.call` for `harness_model` | Serves the tool: `list` and `set`. |
-| `command.run` for `dawa-tools` | Opens the pane. |
-| `ui.render` with `{component: "AbovePrompt"}` | Draws the row above the prompt. |
-| `ui.render` with `{component: "Pane"}` | Draws the panel. |
+| `command.run` for `dawa-tools` | Shows or hides the panel. |
+| `ui.render` with `{component: "AbovePrompt"}` | Draws the divider, the row above the prompt and, when it is on, the panel. |
 
 ### Adding a harness
 
@@ -117,7 +116,7 @@ No environment variables.
 
 ## Notes / limitations
 
-- **The panel is a pane, not a floating box.** It docks beside the transcript in the fullscreen terminal from 110 columns, and opens above the prompt otherwise.
+- **The panel lives in the band above the prompt.** It is not a pane or a floating box: the button expands it in a column on the right, beside token-weather and the other rows, and collapses it again.
 - **The model is set with `/model`.** Picking a model in the panel runs the built-in `/model <id>` as if you typed it, so the session's model and what `/model` shows both change. The choice is saved and re-applied at the next session start. "use session default" runs `/model default`; this assumes `default` is accepted there. Effort is still an override on each request, and a model that takes no effort setting is sent none.
 - **Model names are hard-coded** in `hooks/register.tsx` (`MODELS`, `EFFORTS`). Edit them when new models ship.
 - **Mod toggles need a reload.** `claude plugin enable` and `disable` write settings; the mod then queues `/reload-plugins`. It lists plugins that `claude plugin list` reports, so a mod loaded only with `--plugin-dir` is not listed.
