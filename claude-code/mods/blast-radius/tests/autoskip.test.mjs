@@ -42,7 +42,7 @@ function ctxFor(c, mode, decide) {
 async function decideFor(c, mode, decide) {
   const command = fill(c.command, box);
   assert.notEqual(classify(command), null, `${c.id}: the mod should hold this command at all`);
-  return evaluate(command, classifyAll(command), ctxFor(c, mode, decide));
+  return evaluate(command, classifyAll, ctxFor(c, mode, decide));
 }
 
 describe("rules only", () => {

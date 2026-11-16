@@ -69,8 +69,20 @@ const REMOTE = /(^|[\s;&|(])(ssh|docker\s+exec|kubectl\s+exec|podman\s+exec|vagr
 const HARMLESS = new Set([
   "cd", "pushd", "popd", "mkdir", "touch", "echo", "printf", "true", ":", "test", "[", "pwd", "sleep", "date",
   "ls", "cat", "head", "tail", "wc", "grep", "rg", "jq", "sed", "awk", "sort", "uniq", "cut", "tr", "stat", "du",
-  "diff", "curl", "ssh",
+  "diff", "curl", "ssh", "paste", "seq", "split", "tee", "mktemp", "basename", "dirname", "read",
+  "kill", "pkill", "pgrep",
+  // Shell keywords that run nothing themselves.
+  "for", "case", "done", "fi", "esac", "{", "}", "[[", "break", "continue",
 ]);
+// Before the rm, these could put a file that already exists where the rm will
+// look: move or link it there, mount over it, pop a stash, or run text as
+// commands. Matched as words anywhere in the line, quotes included.
+const MOVERS = new Set([
+  "mv", "ln", "rename", "mmv", "move", "symlink", "mount", "sshfs", "bindfs", "hdiutil", "stash",
+  "sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "source", "exec", "sudo", "doas", "su",
+]);
+// A heredoc fed to one of these is commands, not text.
+const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "ssh", "sudo", "doas", "eval", "source", "exec", "xargs", "env", "docker", "kubectl", "podman", "osascript"]);
 // A path the rules accept is plain text: no quotes, braces, spaces or [classes].
 const PLAIN_PATH = /^[A-Za-z0-9._/*?@+:=,%~-]+$/;
 const VALUE = String.raw`"(?:[^"\\]|\\.)*"|'[^']*'|\$\([^()]*\)|[^\s"']*`;
@@ -224,46 +236,63 @@ function maskQuoted(text) {
 
 /**
  * Every word in command position: the segment's first, and the first inside
- * each `$(`, backtick and pipe, past `do`/`then`/`else`. A quoted or odd word
+ * each `$(`, backtick and pipe, past `do`, `then`, `while` and the like. A quoted or odd word
  * is kept as written, so it reads as not harmless.
  */
 function commandWords(text) {
   text = maskQuoted(text);
   const words = [];
-  const start = /(?:^|(?<=\$\()|(?<=[|`;&]))\s*(?:(?:do|then|else|!)\s+)*([^\s()|;&`<>]+)/g;
+  const start = /(?:^|(?<=\$\()|(?<=[|`;&]))\s*(?:(?:do|then|else|elif|if|while|until|time|!)\s+)*([^\s()|;&`<>]+)/g;
   for (const m of text.matchAll(start)) {
     words.push(m[1]);
   }
   return words;
 }
 
-/**
- * Whether earlier segments write `word` with a redirect (`> f`, `2> f`, `>> f`)
- * and otherwise only read it, with `< f` or with harmless commands: then the
- * file the rm removes is output of this same command line, whatever else the
- * line runs. `< f` is opened by the shell, so it reads even when the command
- * (or a whole `while ... done < f` loop) is not harmless.
- */
-function writtenByRedirect(word, segments) {
-  if (!PLAIN_PATH.test(word) || /[*?]/.test(word)) {
-    return false;
+/** Whether `text` runs something that could move, link or mount an existing file into a path. */
+function movesThingsIn(text) {
+  if (/--remove-(?:source-)?files\b|\.(?:rename|renames|move|symlink|link)\w*\(|renameSync|symlinkSync/.test(text)) {
+    return true;
   }
-  const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const mention = new RegExp(`(^|[^A-Za-z0-9._/~-])${escaped}(?=$|[^A-Za-z0-9._/-])`, "g");
-  const target = /(^|[^<>])(\d|&)?>>?\s*["']?$/;
-  const input = /(^|[^<])\d?<\s*["']?$/;
-  let written = false;
-  for (const { raw, harmless } of segments) {
-    for (const m of raw.matchAll(mention)) {
-      const head = raw.slice(0, m.index + m[1].length);
-      if (target.test(head)) {
-        written = true;
-      } else if (!input.test(head) && !harmless) {
-        return false; // used by a command that could put something else there
+  return text.split(/[^A-Za-z0-9_./-]+/).some((word) => MOVERS.has(word.split("/").pop()));
+}
+
+/**
+ * The command with heredoc bodies taken out, when that is safe to read: no
+ * body goes to a shell and none mentions a deletion. Then a body is only text
+ * (a file `cat > f` writes, a script `python3 -` reads), not segments to parse.
+ * Returns { text, held } where `held` says the heredoc keeps the rules out.
+ */
+export function withoutHeredocBodies(command, segmentsOf) {
+  const lines = String(command).split("\n");
+  const kept = [];
+  const bodies = [];
+  let toShell = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    kept.push(line);
+    const opener = /(^|[^<])<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\3/g;
+    for (const m of line.matchAll(opener)) {
+      const head = line.slice(0, m.index + m[1].length).split(/&&|\|\||[;|&(]/).pop();
+      const word = head.trim().split(/\s+/).find((w) => !/^(?:do|then|else|if|while|until|time|!|[A-Za-z_][A-Za-z0-9_]*=.*)$/.test(w)) ?? "";
+      toShell ||= SHELLS.has(word.split("/").pop());
+      const body = [];
+      for (i += 1; i < lines.length; i++) {
+        const end = m[2] === "-" ? lines[i].replace(/^\t+/, "") : lines[i];
+        if (end === m[4]) {
+          break;
+        }
+        body.push(lines[i]);
       }
+      bodies.push(body.join("\n"));
     }
   }
-  return written;
+  if (bodies.length === 0) {
+    return { text: command, held: false };
+  }
+  const deletes = bodies.some((body) => /(^|[^A-Za-z0-9_-])(rm|rmdir|unlink|rmtree|shred|truncate)([^A-Za-z0-9_-]|$)|-delete\b/.test(body)
+    || segmentsOf(body).some((seg) => seg.risk !== null));
+  return toShell || deletes ? { text: command, held: true } : { text: kept.join("\n"), held: false };
 }
 
 /**
@@ -281,7 +310,6 @@ export function readCommand(command, segments, { cwd, home, tmpdir }) {
   let harmlessBeforeLastRm = true;
   const quoteAt = quoteTracker();
   const seen = []; // raw segments so far, for "named earlier in this command"
-  const earlierSegments = []; // { raw, harmless }, for "written by a redirect"
   let before = "";
   for (const { raw, risk } of segments) {
     const earlierText = seen.join(" ; ");
@@ -289,8 +317,6 @@ export function readCommand(command, segments, { cwd, home, tmpdir }) {
     const text = unwrap(raw);
     const assigned = assignments(text);
     const starts = quoteAt(raw);
-    const commands = commandWords(text);
-    earlierSegments.push({ raw, harmless: !starts.inQuote && commands.length > 0 && commands.every((w) => HARMLESS.has(w)) });
     if (risk !== null && risk.kind === "rm") {
       remote ||= starts.remote;
       harmlessBeforeLastRm = harmlessSoFar;
@@ -302,6 +328,7 @@ export function readCommand(command, segments, { cwd, home, tmpdir }) {
         }
         words.push(word);
       }
+      const mover = movesThingsIn(earlierText);
       const targets = words.map((word) => {
         const clean = word.replace(/^['"]+|['"]+$/g, "");
         const path = base === null ? null : resolveWord(clean, env, base);
@@ -310,9 +337,15 @@ export function readCommand(command, segments, { cwd, home, tmpdir }) {
         const used = name !== undefined
           ? new RegExp(`\\$\\{?${name}\\b`).test(earlierText)
           : earlierText.includes(clean) || (path !== null && earlierText.includes(path));
+        // `h=$(mktemp)`: a new file by construction, whatever its name.
+        const fresh = path === null && name !== undefined && clean.replace(/^\$\{?\w+\}?/, "") === ""
+          && /^\$\(\s*mktemp(?:\s+[-\w.\/~]+)*\s*\)$/.test(exprs[name] ?? "");
         return {
           word: clean, path, earlier: used, expression: path === null && name !== undefined ? exprs[name] ?? null : null,
-          madeByRedirect: path !== null && writtenByRedirect(clean, earlierSegments.slice(0, -1)),
+          fresh,
+          // Nothing before this rm can put an existing file at the path, so if
+          // the path doesn't exist before the line runs, the line makes it.
+          madeHere: !mover,
         };
       });
       before = earlierText;
@@ -336,8 +369,8 @@ export function readCommand(command, segments, { cwd, home, tmpdir }) {
     if (starts.inQuote) {
       continue; // the rest of a quoted argument that a `;` or `|` split, not a command
     }
-    const first = tokenize(text)[0];
-    if (text !== "" && (first === undefined || !HARMLESS.has(first) || /`|\$\(/.test(text))) {
+    const commands = commandWords(text);
+    if (text !== "" && (commands.length === 0 || !commands.every((w) => HARMLESS.has(w)))) {
       harmlessSoFar = false;
     }
   }
@@ -347,7 +380,6 @@ export function readCommand(command, segments, { cwd, home, tmpdir }) {
     harmlessBefore: harmlessBeforeLastRm,
     before,
     remote,
-    heredoc: /<</.test(command),
   };
 }
 
@@ -602,13 +634,15 @@ function mentioned(history, path, shown, cwd) {
  *        decide(facts) -> { p } | { error } }
  * Returns { skip, reason } or { skip: false, note, facts? }.
  */
-export async function evaluate(command, segments, ctx) {
-  const read = readCommand(command, segments, ctx);
+export async function evaluate(command, segmentsOf, ctx) {
+  const doc = withoutHeredocBodies(command, segmentsOf);
+  const read = readCommand(doc.text, segmentsOf(doc.text), ctx);
+  read.heredoc = doc.held;
   if (read.rms.length === 0 || read.otherRisk) {
     return { skip: false, note: null };
   }
   const targets = read.rms.flatMap((r) => r.targets);
-  const resolvable = !read.remote && targets.every((t) => t.path !== null);
+  const resolvable = !read.remote && targets.every((t) => t.path !== null || t.fresh);
 
   // 1. Rules: plain paths inside this session's scratchpad, or nothing to delete.
   let resolved = [];
@@ -619,8 +653,8 @@ export async function evaluate(command, segments, ctx) {
     why = "the command has a heredoc";
   } else if (!resolvable) {
     why = "a path can't be read without running the shell";
-  } else if (!read.harmlessBefore && !targets.every((t) => t.madeByRedirect)) {
-    why = "something before the rm could change the paths";
+  } else if (!read.harmlessBefore && !targets.every((t) => t.madeHere)) {
+    why = "something before the rm could move or link files into its paths";
   }
   // With ctx.askAnyway (the live model test), each stop below is recorded in
   // `stoppedBy` and the model is asked all the same. The hook never sets it.
@@ -630,7 +664,12 @@ export async function evaluate(command, segments, ctx) {
     return ctx.askAnyway ? null : verdict;
   };
   if (resolvable) {
-    resolved = await resolvePaths(ctx.run, ctx.cwd, targets.map((t) => t.path));
+    resolved = await resolvePaths(ctx.run, ctx.cwd, targets.filter((t) => !t.fresh).map((t) => t.path));
+    if (why === null && !read.harmlessBefore && resolved.some((r) => r.exists)) {
+      // Made-here only holds for paths the line makes: one that exists now
+      // could be changed by what runs first.
+      why = "something before the rm could change the paths";
+    }
     if (why === null) {
       const outside = resolved.filter((r) => r.exists && !ctx.scratchRe.test(r.path));
       if (outside.length === 0) {
@@ -692,8 +731,8 @@ export async function evaluate(command, segments, ctx) {
       floor: floorReason(f, ctx.home),
     });
   }
-  const missing = resolved.filter((r) => !r.exists).map((r) => display(r.path, ctx.home));
-  if (missing.length > 0 && !read.harmlessBefore) {
+  const missing = [...resolved.filter((r) => !r.exists).map((r) => display(r.path, ctx.home)), ...targets.filter((t) => t.fresh).map((t) => t.word)];
+  if (missing.length > 0 && !read.harmlessBefore && !targets.every((t) => t.madeHere)) {
     // `ln -s ~/code x && rm -rf x/`: the path only exists once the line runs.
     if (stop({ skip: false, note: "Auto-skip: model not asked, a path only appears once the command runs." })) {
       return stoppedBy;

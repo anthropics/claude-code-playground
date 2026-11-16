@@ -219,7 +219,7 @@ async function autoSkip($, command, toolUseId, settings) {
     history: () => earlierToolInputs($, toolUseId),
     decide: (facts) => askDecider($, settings, facts),
   };
-  return evaluate(command, classifyAll(command), ctx);
+  return evaluate(command, classifyAll, ctx);
 }
 
 /** The inputs of this session's earlier, answered tool calls, as one text. */

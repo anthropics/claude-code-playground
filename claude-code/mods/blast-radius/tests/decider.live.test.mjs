@@ -51,7 +51,7 @@ test("the decision model on every case", { skip: !LIVE && "set DECIDER_LIVE=1 to
   for (const c of CASES) {
     const command = fill(c.command, box);
     const history = (c.history ?? []).map((h) => fill(h, box)).join("\n");
-    const result = await evaluate(command, classifyAll(command), {
+    const result = await evaluate(command, classifyAll, {
       mode: "rules+model",
       askAnyway: true,
       threshold: 1,
