@@ -135,22 +135,56 @@ const READ_ONLY = new Set(["ls", "cat", "echo", "printf", "grep", "rg", "find", 
 
 /** A folder a later `cd arg` moves to, given the folder so far (null = the session folder). */
 function joinDir(dir, arg) {
-  if (arg === undefined || arg === "~" || arg.startsWith("/") || arg.startsWith("~/")) {
+  if (arg === undefined || arg === "~" || arg.startsWith("/") || arg.startsWith("~/") || isWindowsPath(arg)) {
     return arg ?? "~";
   }
   return dir ? `${dir}/${arg}` : arg;
 }
 
+/** A risk found inside `bash -c '...'`, moved to the folder the outer line was in. */
+function inheritDir(inner, dir) {
+  if (dir === null || inner.remote || inner.dir === "-" || isWindowsPath(inner.dir)) {
+    return inner; // nothing to add, a remote command, a `cd -`, or an absolute Windows path
+  }
+  return { ...inner, dir: inner.dir == null ? dir : joinDir(dir, inner.dir) };
+}
+
+const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+
+/**
+ * The script a segment hands to a shell to run, or null: `eval ...`, or
+ * `bash -c '...'` / `su -c '...'` anywhere on the line (so `sudo sh -c`,
+ * `find -exec sh -c` and `xargs bash -c` are read too). Other quoted text is
+ * data and is never read as a command.
+ */
+function shellScript(words) {
+  const base = (w) => w.replace(/^\\/, "").replace(/^.*[\\/]/, "").replace(/\.exe$/i, "").toLowerCase();
+  if (base(words[0]) === "eval") {
+    return words.length > 1 ? words.slice(1).join(" ") : null;
+  }
+  for (let i = 0; i < words.length; i += 1) {
+    const b = base(words[i]);
+    if (!SHELLS.has(b) && b !== "su") {
+      continue;
+    }
+    for (let k = i + 1; k < words.length && words[k].startsWith("-"); k += 1) {
+      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(words[k])) {
+        return words[k + 1] ?? null;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * The first risky segment of a shell command, or null.
  *
- * Read twice: first split only outside quotes, so `ssh host '... && rm x'` and
- * `bash -c '...'` are seen as one command whose quoted part is read on its own.
- * If that finds nothing, the old split (which ignores quotes) runs as well, so
- * anything it used to catch is still caught.
+ * Split only outside quotes, so quoted text (a commit message, an echo) is
+ * data. Quoted text is read as a command only where it is one: the remote
+ * command of `ssh host '...'`, and the script of `bash -c '...'` or `eval`.
  */
 function classify(command) {
-  return classifyParts(splitOutsideQuotes(command), true) ?? classifyParts(command.split(/&&|\|\||;|\||\n/), false);
+  return classifyParts(splitOutsideQuotes(command));
 }
 
 /** Splits on && || ; | and newlines, but not inside '...' or "...". */
@@ -196,7 +230,7 @@ function splitOutsideQuotes(command) {
   return parts;
 }
 
-function classifyParts(segments, quoteAware) {
+function classifyParts(segments) {
   let dir = null; // where a `cd` earlier on the line moved to; null means the session folder
   const scopes = []; // dir to restore when a ( subshell ) closes
   const pushed = []; // pushd stack, for popd
@@ -208,7 +242,7 @@ function classifyParts(segments, quoteAware) {
     for (let k = 0; k < opens; k += 1) {
       scopes.push(dir);
     }
-    const risk = classifySegment(raw, dir, pushed, quoteAware);
+    const risk = classifySegment(raw, dir, pushed);
     if (risk !== null && risk.cd === undefined) {
       return risk;
     }
@@ -226,7 +260,7 @@ function classifyParts(segments, quoteAware) {
 const PREFIXES = new Set(["command", "exec", "env", "nohup", "time", "then", "do", "else", "!"]);
 
 /** One segment: a risk, { cd } for a folder change, or null. */
-function classifySegment(segment, dir, pushed, quoteAware = false) {
+function classifySegment(segment, dir, pushed) {
   {
     const words = tokenize(segment.trim().replace(/^[({]+\s*/, "").replace(/\s*[)}]+$/, ""));
     while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) {
@@ -258,7 +292,7 @@ function classifySegment(segment, dir, pushed, quoteAware = false) {
     }
     const cmd = first.replace(/^\\/, ""); // \rm skips aliases; it's still rm
     const base = cmd.replace(/^.*[\\/]/, "").replace(/\.exe$/i, "").toLowerCase();
-    if (quoteAware && base === "ssh") {
+    if (base === "ssh") {
       const remote = sshRemote(args);
       if (remote !== null && remote.command !== "") {
         const inner = classify(remote.command);
@@ -268,16 +302,11 @@ function classifySegment(segment, dir, pushed, quoteAware = false) {
       }
       return null;
     }
-    if (quoteAware && ["bash", "sh", "zsh", "dash"].includes(base)) {
-      const c = args.findIndex((a) => /^-[a-z]*c[a-z]*$/.test(a));
-      if (c !== -1 && args[c + 1] !== undefined) {
-        const inner = classify(args[c + 1]);
-        if (inner !== null && inner.cd === undefined) {
-          if (dir === null || inner.remote || inner.dir === "-" || isWindowsPath(inner.dir)) {
-            return inner;
-          }
-          return { ...inner, dir: inner.dir == null ? dir : joinDir(dir, inner.dir) };
-        }
+    const script = shellScript(words);
+    if (script !== null) {
+      const inner = classify(script);
+      if (inner !== null && inner.cd === undefined) {
+        return inheritDir(inner, dir);
       }
     }
     if (cmd === "cd") {
@@ -418,7 +447,7 @@ async function resolveWindowsDir($, sessionCwd, dir) {
   if (dir === "~" || dir.startsWith("~/") || dir.includes("$") || dir.includes("%")) {
     return null; // needs the shell to expand it
   }
-  let d = dir.replace(/^\/([A-Za-z])(?=\/|$)/, "$1:"); // Git Bash /c/x -> c:/x
+  let d = dir.replace(/^\/([A-Za-z])(?:\/|$)/, "$1:/"); // Git Bash /c/x -> c:/x, /d -> d:/
   if (!isWindowsPath(d)) {
     d = `${sessionCwd.replace(/[\\/]+$/, "")}/${d}`;
   }
@@ -433,25 +462,24 @@ async function resolveWindowsDir($, sessionCwd, dir) {
 // starts is kept for the session.
 let sleepCommands = null;
 
-// Git for Windows' install folder (c:/Program Files/Git), or null. Looked up once.
-let gitRoot;
+// Git for Windows' install folder (c:/Program Files/Git), or null. Looked up
+// once; callers that arrive mid-lookup wait for the same answer.
+let gitRoot = null;
 
-async function gitForWindowsRoot($) {
-  if (gitRoot !== undefined) {
-    return gitRoot;
-  }
-  gitRoot = null;
+function gitForWindowsRoot($) {
+  gitRoot ??= findGitRoot($);
+  return gitRoot;
+}
+
+async function findGitRoot($) {
   try {
     const run = await $.process.run(["git", "--exec-path"], { timeoutMs: 5000 });
     const exec = run.stdout.trim().replace(/\\/g, "/");
     const root = exec.replace(/\/(mingw64|mingw32|clangarm64)\/libexec\/git-core$/i, "");
-    if (run.exitCode === 0 && root !== exec) {
-      gitRoot = root;
-    }
+    return run.exitCode === 0 && root !== exec ? root : null;
   } catch {
-    // no git, so no Git for Windows
+    return null; // no git, so no Git for Windows
   }
-  return gitRoot;
 }
 
 async function sleepCandidates($) {
