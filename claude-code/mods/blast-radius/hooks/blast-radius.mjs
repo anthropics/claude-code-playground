@@ -273,7 +273,10 @@ function classifySegment(segment, dir, pushed, quoteAware = false) {
       if (c !== -1 && args[c + 1] !== undefined) {
         const inner = classify(args[c + 1]);
         if (inner !== null && inner.cd === undefined) {
-          return inner.dir == null && dir !== null ? { ...inner, dir } : inner;
+          if (dir === null || inner.remote || inner.dir === "-" || isWindowsPath(inner.dir)) {
+            return inner;
+          }
+          return { ...inner, dir: inner.dir == null ? dir : joinDir(dir, inner.dir) };
         }
       }
     }
