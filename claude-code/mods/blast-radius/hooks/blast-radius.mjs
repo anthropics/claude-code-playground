@@ -430,20 +430,56 @@ async function resolveWindowsDir($, sessionCwd, dir) {
 // starts is kept for the session.
 let sleepCommands = null;
 
-async function sleepCandidates($) {
-  const found = [["sleep"]];
+// Git for Windows' install folder (c:/Program Files/Git), or null. Looked up once.
+let gitRoot;
+
+async function gitForWindowsRoot($) {
+  if (gitRoot !== undefined) {
+    return gitRoot;
+  }
+  gitRoot = null;
   try {
     const run = await $.process.run(["git", "--exec-path"], { timeoutMs: 5000 });
     const exec = run.stdout.trim().replace(/\\/g, "/");
     const root = exec.replace(/\/(mingw64|mingw32|clangarm64)\/libexec\/git-core$/i, "");
     if (run.exitCode === 0 && root !== exec) {
-      found.push([`${root}/usr/bin/sleep.exe`]);
+      gitRoot = root;
     }
   } catch {
-    // no git, so no Git for Windows sleep
+    // no git, so no Git for Windows
+  }
+  return gitRoot;
+}
+
+async function sleepCandidates($) {
+  const found = [["sleep"]];
+  const root = await gitForWindowsRoot($);
+  if (root !== null) {
+    found.push([`${root}/usr/bin/sleep.exe`]);
   }
   found.push(["C:/Program Files/Git/usr/bin/sleep.exe"]);
   return found;
+}
+
+// On Windows, `bash` on the PATH is usually WSL's launcher
+// (WindowsApps\bash.exe), which drops every argument after the script, so
+// the measurer would see no paths and report "delete nothing". Use Git for
+// Windows' bash there instead, and refuse to guess if there isn't one.
+async function bashFor($, cwd) {
+  if (!isWindowsPath(cwd)) {
+    return "bash";
+  }
+  const root = await gitForWindowsRoot($);
+  for (const b of [root && `${root}/usr/bin/bash.exe`, root && `${root}/bin/bash.exe`, "C:/Program Files/Git/usr/bin/bash.exe"]) {
+    try {
+      if (b && (await $.fs.exists(b))) {
+        return b;
+      }
+    } catch {
+      // try the next one
+    }
+  }
+  throw new Error("no Git for Windows bash found (the bash on PATH is WSL's and can't be trusted to measure)");
 }
 
 /** Waits about POLL_SECONDS inside a `$` call, which costs the hook no budget. */
@@ -495,6 +531,9 @@ async function measure($, risk, cwd) {
 // The paths are passed to bash as arguments, never as source, so nothing in
 // them runs. compgen -G expands a glob without command substitution.
 const RM_SCRIPT = `
+echo "argc $#"
+# Git for Windows' bash keeps the Windows PATH, where find is System32's.
+export PATH="/usr/bin:/bin:$PATH"
 shopt -s nullglob dotglob
 paths=()
 for p in "$@"; do
@@ -507,7 +546,7 @@ for p in "$@"; do
 done
 if (( \${#paths[@]} == 0 )); then echo "0 0 0"; exit 0; fi
 # A relative path gets ./ in front, so find never reads a name like -delete as an action.
-for i in "\${!paths[@]}"; do case "\${paths[$i]}" in /*) ;; *) paths[$i]="./\${paths[$i]}";; esac; done
+for i in "\${!paths[@]}"; do case "\${paths[$i]}" in /*|[A-Za-z]:*) ;; *) paths[$i]="./\${paths[$i]}";; esac; done
 files=$(find "\${paths[@]}" \\( -type f -o -type l \\) 2>/dev/null | wc -l | tr -d ' ')
 kb=$(du -skc "\${paths[@]}" 2>/dev/null | tail -n1 | cut -f1)
 echo "$files $(( \${kb:-0} * 1024 )) \${#paths[@]}"
@@ -518,8 +557,13 @@ async function measureRm($, risk, cwd) {
   if (risk.targets.length === 0) {
     return { summary: "rm with no paths", lines: [], note: "No paths to expand." };
   }
-  const run = await $.process.run(["bash", "-c", RM_SCRIPT, "blast-radius", ...risk.targets], { cwd, timeoutMs: 15000 });
-  const [head, ...rest] = run.stdout.split("\n").filter((l) => l !== "");
+  const bash = await bashFor($, cwd);
+  const run = await $.process.run([bash, "-c", RM_SCRIPT, "blast-radius", ...risk.targets], { cwd, timeoutMs: 15000 });
+  const [argc, head, ...rest] = run.stdout.split(/\r?\n/).filter((l) => l !== "");
+  // A bash that lost the paths would say "delete nothing"; never trust that.
+  if (argc !== `argc ${risk.targets.length}`) {
+    throw new Error(`the measuring shell got ${argc ?? "no output"} instead of ${risk.targets.length} paths`);
+  }
   const [files, bytes, found] = (head ?? "0 0 0").split(" ").map(Number);
   if (!found) {
     return { summary: `delete nothing: no file matches ${risk.targets.join(" ")}`, lines: [], note: "The paths don't exist, so rm has nothing to remove." };
