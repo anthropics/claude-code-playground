@@ -36,7 +36,7 @@ export function register(on) {
       if (next.signal.aborted) {
         return { deny: "Blast Radius held this command and did not run it: the turn was interrupted. Do not retry it unless the user asks you to." };
       }
-      await $.process.run(["sleep", POLL_SECONDS], { timeoutMs: 5000 });
+      await pause($);
     }
     const mine = { command: String(e.command), risk, report: null, decision: null, where: "pane" };
     held = mine;
@@ -70,10 +70,11 @@ export function register(on) {
           mine.decision = "timeout";
           break;
         }
-        await $.process.run(["sleep", POLL_SECONDS], { timeoutMs: 5000 });
+        await pause($);
       }
-    } catch {
+    } catch (error) {
       mine.decision = "error"; // anything unexpected refuses the command
+      mine.error = String(error?.message ?? error).slice(0, 200);
     } finally {
       decision = mine.decision;
       // Close this call's pane before releasing the hold, so the next call's
@@ -99,7 +100,7 @@ export function register(on) {
       cancel: "the user pressed Cancel",
       timeout: "no answer within 10 minutes",
       interrupted: "the turn was interrupted",
-      error: "Blast Radius hit an error while holding it",
+      error: `Blast Radius hit an error while holding it (${mine.error ?? "unknown error"})`,
     }[decision] ?? "no answer was recorded";
     return {
       deny: `Blast Radius held this command and did not run it: ${why}. It would have: ${summary}. Do not retry it unless the user asks you to.`,
@@ -275,9 +276,76 @@ async function resolveDir($, sessionCwd, dir) {
   if (dir === "-") {
     return null; // `cd -` depends on the shell's history
   }
+  if (isWindowsPath(sessionCwd)) {
+    return await resolveWindowsDir($, sessionCwd, dir);
+  }
   const run = await $.process.run(["bash", "-c", CD_SCRIPT, "blast-radius", dir], { cwd: sessionCwd, timeoutMs: 5000 });
   const out = run.stdout.trim();
   return run.exitCode === 0 && out !== "" ? out : null;
+}
+
+// ---- Windows ---------------------------------------------------------------
+// `bash` on a Windows PATH is often WSL's, which answers in /mnt/c/... paths
+// that a Windows process can't use as its folder, and there is no `sleep` on
+// the PATH at all. So folders are worked out here, and the wait falls back to
+// Git for Windows' own sleep.exe.
+
+function isWindowsPath(p) {
+  return /^[A-Za-z]:[\\/]/.test(String(p ?? "")) || /^\\\\/.test(String(p ?? ""));
+}
+
+/** An absolute Windows folder for `dir` if it exists, or null. */
+async function resolveWindowsDir($, sessionCwd, dir) {
+  if (dir === "~" || dir.startsWith("~/") || dir.includes("$") || dir.includes("%")) {
+    return null; // needs the shell to expand it
+  }
+  let d = dir.replace(/^\/([A-Za-z])(?=\/|$)/, "$1:"); // Git Bash /c/x -> c:/x
+  if (!isWindowsPath(d)) {
+    d = `${sessionCwd.replace(/[\\/]+$/, "")}/${d}`;
+  }
+  try {
+    return (await $.fs.exists(d)) ? d : null;
+  } catch {
+    return null;
+  }
+}
+
+// The commands tried for the hold loop's wait, best first; the first that
+// starts is kept for the session.
+let sleepCommands = null;
+
+async function sleepCandidates($) {
+  const found = [["sleep"]];
+  try {
+    const run = await $.process.run(["git", "--exec-path"], { timeoutMs: 5000 });
+    const exec = run.stdout.trim().replace(/\\/g, "/");
+    const root = exec.replace(/\/(mingw64|mingw32|clangarm64)\/libexec\/git-core$/i, "");
+    if (run.exitCode === 0 && root !== exec) {
+      found.push([`${root}/usr/bin/sleep.exe`]);
+    }
+  } catch {
+    // no git, so no Git for Windows sleep
+  }
+  found.push(["C:/Program Files/Git/usr/bin/sleep.exe"]);
+  return found;
+}
+
+/** Waits about POLL_SECONDS inside a `$` call, which costs the hook no budget. */
+async function pause($) {
+  if (sleepCommands === null) {
+    sleepCommands = await sleepCandidates($);
+  }
+  for (;;) {
+    try {
+      await $.process.run([...sleepCommands[0], POLL_SECONDS], { timeoutMs: 5000 });
+      return;
+    } catch (error) {
+      if (sleepCommands.length === 1) {
+        throw error; // nothing left to try
+      }
+      sleepCommands = sleepCommands.slice(1);
+    }
+  }
 }
 
 /** Splits one segment into words, honouring quotes. Good enough to read flags and paths. */
