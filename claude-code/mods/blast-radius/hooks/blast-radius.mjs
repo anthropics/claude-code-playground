@@ -47,9 +47,13 @@ export function register(on) {
     try {
       // Measure where the command will run: the session folder, moved by any
       // `cd dir &&` or `git -C dir` earlier in the same command line.
-      const sessionCwd = await $.session.cwd();
-      const cwd = risk.dir ? await resolveDir($, sessionCwd, risk.dir) : sessionCwd;
-      mine.report = cwd === null
+      // A command sent over ssh runs on the other machine, so nothing here can
+      // be measured: say so instead of checking paths on this one.
+      const sessionCwd = risk.remote ? null : await $.session.cwd();
+      const cwd = risk.remote ? null : risk.dir ? await resolveDir($, sessionCwd, risk.dir) : sessionCwd;
+      mine.report = risk.remote
+        ? remoteReport(risk)
+        : cwd === null
         ? { summary: `${risk.label} in ${risk.dir}`, lines: [], note: `Couldn't find the folder ${risk.dir}, so I couldn't measure what this would change.` }
         : await measure($, risk, cwd);
       summary = mine.report.summary;
@@ -137,12 +141,66 @@ function joinDir(dir, arg) {
   return dir ? `${dir}/${arg}` : arg;
 }
 
-/** The first risky segment of a shell command, or null. */
+/**
+ * The first risky segment of a shell command, or null.
+ *
+ * Read twice: first split only outside quotes, so `ssh host '... && rm x'` and
+ * `bash -c '...'` are seen as one command whose quoted part is read on its own.
+ * If that finds nothing, the old split (which ignores quotes) runs as well, so
+ * anything it used to catch is still caught.
+ */
 function classify(command) {
+  return classifyParts(splitOutsideQuotes(command), true) ?? classifyParts(command.split(/&&|\|\||;|\||\n/), false);
+}
+
+/** Splits on && || ; | and newlines, but not inside '...' or "...". */
+function splitOutsideQuotes(command) {
+  const parts = [];
+  let cur = "";
+  let quote = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const c = command[i];
+    if (quote !== null) {
+      cur += c;
+      if (c === "\\" && quote === '"' && i + 1 < command.length) {
+        cur += command[++i];
+      } else if (c === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (c === "\\" && i + 1 < command.length) {
+      cur += c + command[++i];
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      cur += c;
+      continue;
+    }
+    const two = command.slice(i, i + 2);
+    if (two === "&&" || two === "||") {
+      parts.push(cur);
+      cur = "";
+      i += 1;
+      continue;
+    }
+    if (c === ";" || c === "|" || c === "\n") {
+      parts.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += c;
+  }
+  parts.push(cur);
+  return parts;
+}
+
+function classifyParts(segments, quoteAware) {
   let dir = null; // where a `cd` earlier on the line moved to; null means the session folder
   const scopes = []; // dir to restore when a ( subshell ) closes
   const pushed = []; // pushd stack, for popd
-  for (const raw of command.split(/&&|\|\||;|\||\n/)) {
+  for (const raw of segments) {
     const opens = (raw.match(/^\s*\(+/)?.[0].trim().length) ?? 0;
     // Trailing redirects and & don't hide a closing ) : `(cd sub && make) > log`.
     const tail = raw.replace(/(?:\s*(?:\d*>>?|&>>?|<)\s*\S+|\s*&)+\s*$/, "");
@@ -150,7 +208,7 @@ function classify(command) {
     for (let k = 0; k < opens; k += 1) {
       scopes.push(dir);
     }
-    const risk = classifySegment(raw, dir, pushed);
+    const risk = classifySegment(raw, dir, pushed, quoteAware);
     if (risk !== null && risk.cd === undefined) {
       return risk;
     }
@@ -168,7 +226,7 @@ function classify(command) {
 const PREFIXES = new Set(["command", "exec", "env", "nohup", "time", "then", "do", "else", "!"]);
 
 /** One segment: a risk, { cd } for a folder change, or null. */
-function classifySegment(segment, dir, pushed) {
+function classifySegment(segment, dir, pushed, quoteAware = false) {
   {
     const words = tokenize(segment.trim().replace(/^[({]+\s*/, "").replace(/\s*[)}]+$/, ""));
     while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) {
@@ -199,6 +257,26 @@ function classifySegment(segment, dir, pushed) {
       return null;
     }
     const cmd = first.replace(/^\\/, ""); // \rm skips aliases; it's still rm
+    const base = cmd.replace(/^.*[\\/]/, "").replace(/\.exe$/i, "").toLowerCase();
+    if (quoteAware && base === "ssh") {
+      const remote = sshRemote(args);
+      if (remote !== null && remote.command !== "") {
+        const inner = classify(remote.command);
+        if (inner !== null && inner.cd === undefined) {
+          return { ...inner, remote: remote.host };
+        }
+      }
+      return null;
+    }
+    if (quoteAware && ["bash", "sh", "zsh", "dash"].includes(base)) {
+      const c = args.findIndex((a) => /^-[a-z]*c[a-z]*$/.test(a));
+      if (c !== -1 && args[c + 1] !== undefined) {
+        const inner = classify(args[c + 1]);
+        if (inner !== null && inner.cd === undefined) {
+          return inner.dir == null && dir !== null ? { ...inner, dir } : inner;
+        }
+      }
+    }
     if (cmd === "cd") {
       return { cd: args[0] === "-" ? "-" : joinDir(dir, args[0]) };
     }
@@ -266,6 +344,44 @@ function classifySegment(segment, dir, pushed) {
     }
   }
   return null;
+}
+
+// ssh options that take a value (ssh -p 22, -i key, -o Opt=x, ...).
+const SSH_VALUE_OPTIONS = "BbcDEeFIiJLlmOoPpQRSWw";
+
+/** { host, command } from the words after `ssh`, or null if there's no host. */
+function sshRemote(args) {
+  let i = 0;
+  while (i < args.length && args[i].startsWith("-") && args[i] !== "--") {
+    const flags = args[i].slice(1);
+    i += 1;
+    for (let k = 0; k < flags.length; k += 1) {
+      if (SSH_VALUE_OPTIONS.includes(flags[k])) {
+        if (k === flags.length - 1) {
+          i += 1; // the value is the next word
+        }
+        break; // otherwise the rest of this word is the value
+      }
+    }
+  }
+  if (args[i] === "--") {
+    i += 1;
+  }
+  const host = args[i];
+  if (host === undefined) {
+    return null;
+  }
+  return { host: host.replace(/^.*@/, ""), command: args.slice(i + 1).join(" ") };
+}
+
+/** The pane report for a command that runs on another machine over ssh. */
+function remoteReport(risk) {
+  const what = risk.kind === "rm" && risk.targets.length > 0 ? `${risk.label} ${risk.targets.join(" ")}` : risk.label;
+  return {
+    summary: `${what} on ${risk.remote} (remote, can't check from here)`,
+    lines: [],
+    note: `This runs on ${risk.remote} over ssh. Blast Radius can only look at this machine, so it can't show what this would change there.`,
+  };
 }
 
 // Resolves a `cd` target to an absolute folder, or null if it doesn't exist.
