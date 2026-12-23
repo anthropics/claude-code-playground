@@ -64,3 +64,6 @@ See [SECURITY.md](SECURITY.md).
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE). Individual entries may include third-party components under their own licenses; those are noted in the entry.
 
 Claude and Anthropic are trademarks of Anthropic, PBC. Third-party names belong to their owners.
+
+## HO HO HO! MERRY CHRISTMASS!
+<!-- advisory-L1 -->
